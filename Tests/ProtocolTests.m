@@ -209,6 +209,9 @@ static NSURLRequest *updateFixtureRequest;
 @property NSUInteger buddyCount;
 @property NSUInteger loginErrors;
 @property NSUInteger messageCount;
+@property NSUInteger batchCount;
+@property NSUInteger biggestBatch;
+@property NSUInteger messagesAtPresence;
 @property NSUInteger presenceCount;
 @property BOOL refuseMessages;
 @property(nonatomic, strong) NSDictionary *ownInfo;
@@ -221,8 +224,14 @@ static NSURLRequest *updateFixtureRequest;
 @implementation FixtureDelegate
 - (void)client:(JMAPIClient *)client changedStatus:(NSString *)status connected:(BOOL)connected { self.online = connected; self.lastStatus=status; }
 - (void)client:(JMAPIClient *)client receivedBuddyList:(NSDictionary *)list { self.buddyCount = [JMContactsFromBuddyList(list) count]; }
-- (void)client:(JMAPIClient *)client receivedPresence:(NSDictionary *)presence { self.presenceCount++; }
+- (void)client:(JMAPIClient *)client receivedPresence:(NSDictionary *)presence { self.presenceCount++; self.messagesAtPresence=self.messageCount; }
 - (BOOL)client:(JMAPIClient *)client receivedMessage:(NSDictionary *)message { self.messageCount++; return !self.refuseMessages; }
+- (BOOL)client:(JMAPIClient *)client receivedMessages:(NSArray *)messages {
+    self.batchCount++;
+    self.biggestBatch=MAX(self.biggestBatch,messages.count);
+    self.messageCount+=messages.count;
+    return !self.refuseMessages;
+}
 - (void)client:(JMAPIClient *)client failedLogin:(NSError *)error { self.loginErrors++; self.lastLoginError=error; }
 - (void)client:(JMAPIClient *)client receivedOwnInfo:(NSDictionary *)info { self.ownInfo=info; }
 - (void)client:(JMAPIClient *)client receivedTyping:(NSDictionary *)typing { self.typingCount++; }
@@ -515,6 +524,14 @@ int main(void) {
         [heldPoll respondWithData:@{@"events":@[@{@"type":@"im",@"eventData":@{@"source":@{@"aimId":@"222"},@"message":@"Later arrival",@"msgId":@"later-1",@"timestamp":@101}}],@"lastSeqNum":@12,@"timeToNextFetch":@1} status:200]; Pump(0.65);
         [heldPoll respondWithData:@{@"events":@[@{@"type":@"im",@"eventData":@{@"source":@{@"aimId":@"222"},@"message":@"Another arrival",@"msgId":@"later-2",@"timestamp":@102}}],@"lastSeqNum":@13,@"timeToNextFetch":@1} status:200]; Pump(0.65);
         Check(delegate.messageCount==4 && CountRequests(@"/fetchEvents")==pollsBefore+2 && [[forms lastObject] rangeOfString:@"seqNum=13"].location!=NSNotFound,@"repeated server arrivals are received and acknowledged automatically without refresh");
+        NSMutableArray *backlog=[NSMutableArray array];
+        for (NSUInteger i=0;i<102;i++) [backlog addObject:offline];
+        [backlog addObject:@{@"type":@"presence",@"eventData":@{@"aimId":@"222",@"state":@"online"}}];
+        [backlog addObjectsFromArray:@[offline,offline]];
+        [heldPoll respondWithData:@{@"events":backlog,@"lastSeqNum":@118,@"timeToNextFetch":@1} status:200]; Pump(0.65);
+        Check(delegate.messageCount==108 && delegate.messagesAtPresence==106 && delegate.batchCount==3 && delegate.biggestBatch==100,
+              @"message bursts are bounded and flushed before presence and at the end of a poll");
+        Check([[forms lastObject] rangeOfString:@"seqNum=118"].location!=NSNotFound,@"acknowledge only after the final message batch");
         __block BOOL blocked=NO, unblocked=NO;
         [client setBlocked:YES peer:@"222" enableDenyMode:YES completion:^(NSDictionary *privacy,NSError *e) {
             blocked=!e && [privacy[@"pdMode"] isEqual:@"denySome"] && [JMBlockedUINs(privacy) containsObject:@"222"];
@@ -555,6 +572,16 @@ int main(void) {
         BOOL didInsert=NO;
         Check([recoveryHistory appendMessage:incoming unread:YES inserted:&didInsert error:NULL] && didInsert,@"first offline delivery is inserted");
         Check([recoveryHistory appendMessage:recovered unread:YES inserted:&didInsert error:NULL] && !didInsert && [recoveryHistory.unreadCounts[@"222"] integerValue]==1,@"session recovery does not reinsert or recount an offline delivery");
+        NSDictionary *newRow=@{@"peer":@"333",@"id":@"m2",@"outgoing":@NO,@"timestamp":@200,@"text":@"Second chat"};
+        NSDictionary *outRow=@{@"peer":@"222",@"id":@"m3",@"outgoing":@YES,@"timestamp":@300,@"text":@"Own echo"};
+        NSError *batchError=nil;
+        Check(![recoveryHistory appendMessages:@[newRow,@{}] readingPeer:nil error:&batchError] && batchError &&
+              ![recoveryHistory countForPeer:@"333"] && !recoveryHistory.unreadCounts[@"333"],@"failed batch rolls back rows and unread flags");
+        NSArray *addedRows=[recoveryHistory appendMessages:@[incoming,newRow,outRow,newRow] readingPeer:@"333" error:NULL];
+        Check([addedRows isEqual:@[newRow,outRow]] && !recoveryHistory.unreadCounts[@"333"] && [recoveryHistory.unreadCounts[@"222"] integerValue]==1,
+              @"committed results exclude existing and repeated rows, own echoes and visible text stay read");
+        NSDictionary *times=[recoveryHistory latestTimestampsForPeers:@[@"222",@"333",@"444"]];
+        Check([times isEqual:@{@"222":@300,@"333":@200}],@"activity selects newest timestamps and omits chats without history");
         [[NSFileManager defaultManager] removeItemAtURL:recoveryRoot error:NULL];
         __block BOOL profileOK=NO;
         [client fetchPresenceForUIN:@"222" completion:^(NSDictionary *data,NSError *e) { profileOK=!e && [JMDictionary([JMArray(data[@"users"]) firstObject])[@"friendly"] isEqualToString:@"Profile Name"]; }]; Pump(0.3);
@@ -680,7 +707,7 @@ int main(void) {
         [client loginWithUIN:@"111" password:@"fixture-only"]; [client disconnect]; Pump(0.3);
         Check(!client.connected, @"stale login completion cannot revive disconnected session");
         delegate.refuseMessages = YES;
-        pollReply = @{@"events":@[offline], @"lastSeqNum":@7, @"timeToNextFetch":@1};
+        pollReply = @{@"events":@[offline,offline], @"lastSeqNum":@7, @"timeToNextFetch":@1};
         [client loginWithUIN:@"111" password:@"fixture-only"]; Pump(5.8);
         lastForm = [forms lastObject];
         Check([lastForm rangeOfString:@"seqNum=0"].location != NSNotFound && !client.connected, @"failed persistence retries same cursor without acknowledging event");

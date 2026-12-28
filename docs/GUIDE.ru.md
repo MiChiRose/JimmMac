@@ -448,11 +448,14 @@ Finder на самом Mac: `~/Desktop/JimmMac-Mavericks/build/JimmMac.app`.
 
 ```sh
 JIMMMAC_NATIVE_TESTS=1 bash scripts/test.sh
-JIMMMAC_NATIVE_TESTS=1 JIMMMAC_IMPROVEMENTS_ONLY=1 bash scripts/ui-smoke.sh
+JIMMMAC_NATIVE_TESTS=1 bash scripts/ui-smoke.sh
 python3 scripts/check-localization.py
 ```
 
-Для тестов интерфейса нужен графический сеанс. Снимки и тестовые бинарники
+Для тестов интерфейса нужен графический сеанс. Для сокращённого прогона
+добавьте `JIMMMAC_IMPROVEMENTS_ONLY=1` перед `bash scripts/ui-smoke.sh`.
+Оба режима проверяют повторную доставку сообщений, счётчики и позицию
+чтения при заполнении страницы из 200 сообщений. Снимки и тестовые бинарники
 попадают в `build/native-tests`. Нативный режим пропускает интеграцию со
 старой файловой Связкой ключей и проверку положительного сценария старого
 Security.framework на архивной цепочке GitHub. Проверки обоих сетевых путей

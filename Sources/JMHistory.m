@@ -92,6 +92,20 @@ static void Contains(sqlite3_context *context,int argc,sqlite3_value **values) {
     sqlite3_stmt *s=NULL; NSUInteger n=0;
     if (sqlite3_prepare_v2(_database,"SELECT count(*) FROM messages WHERE peer=?",-1,&s,NULL)==SQLITE_OK) { Bind(s,1,peer); if (sqlite3_step(s)==SQLITE_ROW) n=(NSUInteger)sqlite3_column_int64(s,0); } sqlite3_finalize(s); return n;
 }
+- (NSDictionary *)latestTimestampsForPeers:(NSArray *)peers {
+    // One indexed seek per candidate. Sorting never needs the message body.
+    NSMutableDictionary *times=[NSMutableDictionary dictionaryWithCapacity:peers.count];
+    sqlite3_stmt *s=NULL;
+    if (peers.count && sqlite3_prepare_v2(_database,"SELECT ts FROM messages WHERE peer=? ORDER BY ts DESC,id DESC LIMIT 1",-1,&s,NULL)==SQLITE_OK) {
+        for (NSString *peer in peers) {
+            Bind(s,1,peer);
+            if (sqlite3_step(s)==SQLITE_ROW) times[peer]=@(sqlite3_column_double(s,0));
+            sqlite3_reset(s);
+        }
+    }
+    sqlite3_finalize(s);
+    return times;
+}
 - (NSDictionary *)lastMessageForPeer:(NSString *)peer { return [[self query:@"SELECT payload,state FROM messages WHERE peer=? ORDER BY ts DESC,id DESC LIMIT 1" strings:@[peer ?: @""] database:_database] firstObject]; }
 - (NSDictionary *)messageWithID:(NSString *)identifier peer:(NSString *)peer { return [[self query:@"SELECT payload,state FROM messages WHERE peer=? AND id=?" strings:@[peer ?: @"",identifier ?: @""] database:_database] firstObject]; }
 - (NSUInteger)indexOfMessage:(NSString *)identifier peer:(NSString *)peer {
@@ -191,6 +205,24 @@ static void Contains(sqlite3_context *context,int argc,sqlite3_value **values) {
     if (ok) { Bind(s,1,peer); Bind(s,2,identifier); sqlite3_bind_double(s,3,timestamp); sqlite3_bind_int(s,4,[message[@"outgoing"] boolValue]); sqlite3_bind_int(s,5,unread && ![message[@"outgoing"] boolValue]); Bind(s,6,JMString(message[@"delivery"]).length ? message[@"delivery"] : ([message[@"outgoing"] boolValue] ? @"accepted" : @"")); Bind(s,7,message[@"text"]); Bind(s,8,[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]); ok=sqlite3_step(s)==SQLITE_DONE; }
     if (ok && inserted) *inserted=sqlite3_changes(_database)>0;
     sqlite3_finalize(s); if (!ok && error) *error=HistoryError(); return ok;
+}
+- (NSArray *)appendMessages:(NSArray *)messages readingPeer:(NSString *)peer error:(NSError **)error {
+    if (!messages.count) return @[];
+    BOOL transaction=messages.count>1;
+    if (transaction && ![self execute:@"BEGIN IMMEDIATE" error:error]) return nil;
+    NSMutableArray *added=[NSMutableArray array];
+    BOOL ok=YES;
+    for (NSDictionary *message in messages) {
+        BOOL inserted=NO;
+        ok=[self appendMessage:message unread:![peer isEqual:message[@"peer"]] inserted:&inserted error:error];
+        if (!ok) break;
+        if (inserted) [added addObject:message];
+    }
+    if (transaction) {
+        if (ok) ok=[self execute:@"COMMIT" error:error];
+        if (!ok) [self execute:@"ROLLBACK" error:NULL];
+    }
+    return ok ? added : nil;
 }
 - (NSDictionary *)unreadCounts {
     NSMutableDictionary *counts=[NSMutableDictionary dictionary]; sqlite3_stmt *s=NULL;

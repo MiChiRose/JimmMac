@@ -5,6 +5,9 @@
 - (NSArray *)messagesForPeer:(NSString *)peer;
 - (NSArray *)messagesForPeer:(NSString *)peer offset:(NSUInteger)offset limit:(NSUInteger)limit;
 - (NSUInteger)countForPeer:(NSString *)peer;
+- (NSDictionary *)latestTimestampsForPeers:(NSArray *)peers;
+// Returns only newly committed rows in input order, or nil on failure.
+- (NSArray *)appendMessages:(NSArray *)messages readingPeer:(NSString *)peer error:(NSError **)error;
 - (NSDictionary *)lastMessageForPeer:(NSString *)peer;
 - (NSDictionary *)messageWithID:(NSString *)identifier peer:(NSString *)peer;
 - (NSUInteger)indexOfMessage:(NSString *)identifier peer:(NSString *)peer;

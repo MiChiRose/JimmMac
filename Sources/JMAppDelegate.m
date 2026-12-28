@@ -77,6 +77,10 @@ static NSString *JMState(NSDictionary *contact) {
     return JML(@"Не в сети");
 }
 
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 101100
+@interface JMAppDelegate () <NSSearchFieldDelegate>
+@end
+#endif
 @interface JMAppDelegate () <JMAvatarStoreDelegate, NSMenuDelegate, JMNotificationAlertsDelegate>
 @property(nonatomic) BOOL changingPrivacy;
 @property(nonatomic) BOOL restoringMessages;
@@ -1472,19 +1476,13 @@ static NSString *JMState(NSDictionary *contact) {
             error=[NSError errorWithDomain:JMAPIErrorDomain code:-1 userInfo:@{NSLocalizedDescriptionKey:JML(@"Сервер вернул неизвестный формат истории.")}];
         }
         if (error) { if (manual) [self showError:JML(@"Не удалось восстановить сообщения") detail:error.localizedDescription]; return; }
-        NSUInteger added=0; BOOL saved=YES;
+        NSMutableArray *messages=[NSMutableArray array];
         for (id row in [JMArray(data[@"msgs"]) reverseObjectEnumerator]) {
             NSDictionary *message=JMMessageFromStoredIM(JMDictionary(row),peer,uin);
-            if (!message) continue;
-            BOOL inserted=NO;
-            if (![self saveIncomingMessage:message quiet:YES inserted:&inserted]) { saved=NO; break; }
-            if (inserted) added++;
+            if (message) [messages addObject:message];
         }
-        if (added) {
-            [self persistConversationPeers];
-            if ([peer isEqual:self.selectedPeer]) [self renderTranscript];
-            [self reloadContacts]; [self updateDockBadge];
-        }
+        NSUInteger added=0;
+        BOOL saved=[self saveIncomingMessages:messages quiet:YES added:&added];
         if (manual && saved) [self showError:JML(@"История текущей сессии проверена") detail:[NSString stringWithFormat:JML(@"Добавлено сообщений: %lu"),(unsigned long)added]];
     }];
 }
@@ -2860,45 +2858,96 @@ static NSString *JMState(NSDictionary *contact) {
     if (changedAvatar) [self.avatars refreshUIN:peer];
 }
 - (BOOL)client:(JMAPIClient *)client receivedMessage:(NSDictionary *)message {
-    BOOL inserted=NO;
-    if (![self saveIncomingMessage:message quiet:NO inserted:&inserted]) return NO;
-    if (!inserted) return YES;
-    [self persistConversationPeers];
-    if ([message[@"peer"] isEqual:self.selectedPeer]) [self renderTranscript];
-    [self reloadContacts]; [self updateDockBadge]; return YES;
+    return [self client:client receivedMessages:@[message]];
 }
-- (BOOL)saveIncomingMessage:(NSDictionary *)message quiet:(BOOL)quiet inserted:(BOOL *)inserted {
+- (BOOL)client:(JMAPIClient *)client receivedMessages:(NSArray *)messages {
+    return [self saveIncomingMessages:messages quiet:NO added:NULL];
+}
+- (BOOL)saveIncomingMessages:(NSArray *)messages quiet:(BOOL)quiet added:(NSUInteger *)count {
     if (!self.history) return NO;
-    NSString *peer=message[@"peer"];
-    BOOL reading=[peer isEqual:self.selectedPeer] && [self isReadingConversation];
+    NSString *peer=self.selectedPeer;
+    NSUInteger selectedIncoming=0;
+    BOOL touchesSelection=NO;
+    for (NSDictionary *message in messages) {
+        if (![peer isEqual:message[@"peer"]]) continue;
+        touchesSelection=YES;
+        if (![message[@"outgoing"] boolValue]) selectedIncoming++;
+    }
+    NSClipView *clip=self.transcript.enclosingScrollView.contentView;
+    BOOL atBottom=NSMaxY(clip.bounds)>=NSHeight(self.transcript.bounds)-24;
+    BOOL following=touchesSelection && !self.transcript.selectedRange.length && atBottom &&
+        self.transcriptOffset+200>=[self.history countForPeer:peer];
+    BOOL reading=following && [self isReadingConversation];
+    // A background conversation must not scroll past unread text. Otherwise
+    // activating the window at the new bottom would mark the whole backlog read.
+    BOOL showFirst=following && selectedIncoming && (!reading || selectedIncoming>1);
     NSError *error=nil;
-    if (![self.history appendMessage:message unread:!reading inserted:inserted error:&error]) {
+    NSArray *added=[self.history appendMessages:messages readingPeer:reading && !showFirst ? peer : nil error:&error];
+    if (!added) {
         if (!self.showedHistoryError) { self.showedHistoryError=YES; [self showError:JML(@"Не удалось сохранить историю") detail:error.localizedDescription]; }
         return NO;
     }
-    if (!*inserted) return YES;
-    if (!self.contacts[peer]) {
-        NSString *name=JMString(message[@"name"]);
-        self.contacts[peer]=[@{@"aimId":peer,@"friendly":name.length ? name : peer,@"state":@"offline"} mutableCopy];
+    self.showedHistoryError=NO;
+    if (count) *count=added.count;
+    if (!added.count) return YES;
+
+    BOOL redraw=NO, newChat=NO, archiveChanged=NO, sound=NO, attention=NO;
+    for (NSDictionary *message in added) {
+        NSString *sender=message[@"peer"];
+        BOOL selected=[peer isEqual:sender];
+        if (selected) redraw=YES;
+        if (!self.contacts[sender]) {
+            NSString *name=JMString(message[@"name"]);
+            self.contacts[sender]=[@{@"aimId":sender,@"friendly":name.length ? name : sender,@"state":@"offline"} mutableCopy];
+        }
+        if (![self.conversationPeers containsObject:sender]) {
+            [self.conversationPeers addObject:sender];
+            newChat=YES;
+        }
+        if ([message[@"outgoing"] boolValue]) continue;
+        if ([self.archivedPeers containsObject:sender]) {
+            [self.archivedPeers removeObject:sender];
+            archiveChanged=YES;
+        }
+        BOOL visible=reading && selected;
+        if (!visible || showFirst) self.unread[sender]=@([self.unread[sender] integerValue]+1);
+        if (quiet || [self.mutedPeers containsObject:sender]) continue;
+        if (!visible || self.audioAlerts.soundInOpenConversation) sound=YES;
+        if (!visible) {
+            [self.notificationAlerts queueMessageFrom:sender name:JMName(self.contacts[sender]) text:JMString(message[@"text"])];
+            attention=YES;
+        }
     }
-    [self.conversationPeers addObject:peer];
-    BOOL incoming=![message[@"outgoing"] boolValue];
-    if (incoming && [self.archivedPeers containsObject:peer]) {
-        [self.archivedPeers removeObject:peer];
-        [self persistArchivedPeers];
+    if (newChat) [self persistConversationPeers];
+    if (archiveChanged) [self persistArchivedPeers];
+    if (redraw) {
+        // Keep the page fixed while reading older text, even as a full tail page rolls over.
+        self.transcriptTail=following;
+        NSString *first=showFirst ? [self.history firstUnreadIDForPeer:peer] : nil;
+        if (first) {
+            [self setTranscriptAroundID:first];
+            // Keep the whole last page when it already includes the first unread row.
+            NSUInteger total=[self.history countForPeer:peer];
+            self.transcriptOffset=MIN(self.transcriptOffset,total>200 ? total-200 : 0);
+        }
+        [self renderTranscript];
+        if (first && self.transcriptRanges[first]) {
+            self.renderingTranscript=YES;
+            [self.transcript scrollRangeToVisible:[self.transcriptRanges[first] rangeValue]];
+            self.renderingTranscript=NO;
+            [self markSelectedRead];
+        }
     }
-    if (incoming && !reading) self.unread[peer]=@([self.unread[peer] integerValue]+1);
-    if (incoming && !quiet && ![self.mutedPeers containsObject:peer]) {
-        if (!reading || self.audioAlerts.soundInOpenConversation) [self.audioAlerts playEvent:@"message"];
-        if (!reading) [self.notificationAlerts queueMessageFrom:peer name:JMName(self.contacts[peer]) text:JMString(message[@"text"])];
-        if (!reading && self.notificationAlerts.dockAttentionEnabled && ![NSApp isActive]) [NSApp requestUserAttention:NSInformationalRequest];
-    }
+    [self reloadContacts];
+    [self updateDockBadge];
+    if (sound) [self.audioAlerts playEvent:@"message"];
+    if (attention && self.notificationAlerts.dockAttentionEnabled && ![NSApp isActive]) [NSApp requestUserAttention:NSInformationalRequest];
     return YES;
 }
 - (BOOL)isReadingConversation {
     NSClipView *clip=self.transcript.enclosingScrollView.contentView;
     BOOL atBottom=NSMaxY(clip.bounds)>=NSHeight(self.transcript.bounds)-24;
-    return !self.renderingTranscript && self.transcriptOffset+200>=[self.history countForPeer:self.selectedPeer ?: @""] && atBottom && [NSApp isActive] && self.chatWindow.isKeyWindow && self.chatWindow.isVisible && !self.chatWindow.isMiniaturized;
+    return !self.renderingTranscript && !self.transcript.selectedRange.length && self.transcriptOffset+200>=[self.history countForPeer:self.selectedPeer ?: @""] && atBottom && [NSApp isActive] && self.chatWindow.isKeyWindow && self.chatWindow.isVisible && !self.chatWindow.isMiniaturized;
 }
 - (void)updateDockBadge {
     NSInteger total=0; for (NSString *peer in self.unread) if (![self.archivedPeers containsObject:peer]) total+=[self.unread[peer] integerValue];
@@ -3010,12 +3059,13 @@ static NSString *JMState(NSDictionary *contact) {
     if (query.length) [peers unionSet:self.serverContactIDs];
     else [peers minusSet:self.archivedPeers];
     NSMutableArray *matches=[NSMutableArray array];
+    NSDictionary *activity=[self.history latestTimestampsForPeers:self.conversationPeers.allObjects];
     for (NSString *peer in peers) {
         NSDictionary *contact=self.contacts[peer] ?: @{@"aimId":peer,@"friendly":peer};
         if (query.length && [JMName(contact) rangeOfString:query options:NSCaseInsensitiveSearch|NSDiacriticInsensitiveSearch].location==NSNotFound &&
             [peer rangeOfString:query].location==NSNotFound) continue;
         BOOL recent=[self.conversationPeers containsObject:peer];
-        NSTimeInterval time=recent ? [[self.history lastMessageForPeer:peer][@"timestamp"] doubleValue] : 0;
+        NSTimeInterval time=[activity[peer] doubleValue];
         [matches addObject:@{@"contact":contact,@"exact":@([peer isEqual:query]),@"pinned":@([self.pinnedPeers containsObject:peer]),
             @"recent":@(recent),@"time":@(time)}];
     }
@@ -3068,14 +3118,13 @@ static NSString *JMState(NSDictionary *contact) {
 - (void)openNextUnread:(id)sender {
     if (![self canNavigateConversations] || !self.unread.count) return;
     NSMutableArray *peers=[NSMutableArray array];
-    NSMutableDictionary *activity=[NSMutableDictionary dictionary];
     for (NSString *peer in self.unread) {
         if ([self.archivedPeers containsObject:peer] || [self.unread[peer] integerValue]<=0) continue;
         [peers addObject:peer];
-        activity[peer]=@([[self.history lastMessageForPeer:peer][@"timestamp"] doubleValue]);
     }
+    NSDictionary *activity=[self.history latestTimestampsForPeers:peers];
     [peers sortUsingComparator:^NSComparisonResult(NSString *a,NSString *b) {
-        NSComparisonResult order=[activity[b] compare:activity[a]];
+        NSComparisonResult order=[(activity[b] ?: @0) compare:(activity[a] ?: @0)];
         return order==NSOrderedSame ? [a compare:b] : order;
     }];
     NSUInteger current=self.selectedPeer ? [peers indexOfObject:self.selectedPeer] : NSNotFound;
@@ -3113,6 +3162,7 @@ static NSString *JMState(NSDictionary *contact) {
         if (!conversations && self.selectedGroup.length && ![JMArray(contact[@"groups"]) containsObject:self.selectedGroup]) continue;
         if (![query length] || [JMName(contact) rangeOfString:query options:NSCaseInsensitiveSearch].location != NSNotFound || [JMString(contact[@"aimId"]) rangeOfString:query].location != NSNotFound) [contacts addObject:contact];
     }
+    NSDictionary *activity=conversations ? [self.history latestTimestampsForPeers:[contacts valueForKey:@"aimId"]] : nil;
     [contacts sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         if (conversations) {
             BOOL pinnedA=[self.pinnedPeers containsObject:a[@"aimId"]], pinnedB=[self.pinnedPeers containsObject:b[@"aimId"]];
@@ -3127,11 +3177,10 @@ static NSString *JMState(NSDictionary *contact) {
             if (![aGroup isEqual:bGroup]) return [aGroup compare:bGroup];
         }
         if (conversations) {
-            NSDictionary *lastA = [self.history lastMessageForPeer:a[@"aimId"]];
-            NSDictionary *lastB = [self.history lastMessageForPeer:b[@"aimId"]];
-            NSComparisonResult recency = [@([lastB[@"timestamp"] doubleValue]) compare:@([lastA[@"timestamp"] doubleValue])];
-            if (recency != NSOrderedSame) return recency;
-            return [JMName(a) localizedCaseInsensitiveCompare:JMName(b)];
+            NSComparisonResult recency=[(activity[b[@"aimId"]] ?: @0) compare:(activity[a[@"aimId"]] ?: @0)];
+            if (recency!=NSOrderedSame) return recency;
+            NSComparisonResult name=[JMName(a) localizedCaseInsensitiveCompare:JMName(b)];
+            return name==NSOrderedSame ? [a[@"aimId"] compare:b[@"aimId"]] : name;
         }
         BOOL aOnline = ![JMState(a) isEqualToString:JML(@"Не в сети")], bOnline = ![JMState(b) isEqualToString:JML(@"Не в сети")];
         if (aOnline != bOnline) return aOnline ? NSOrderedAscending : NSOrderedDescending;
@@ -3238,8 +3287,9 @@ static NSString *JMState(NSDictionary *contact) {
     cell.groupOnly=contact[@"_collapsedGroup"]!=nil;
     if (cell.groupOnly) { cell.toolTip=JML(@"Нажмите, чтобы развернуть группу."); cell.textField.stringValue=cell.groupTitle; return cell; }
     NSString *detail = [NSString stringWithFormat:@"%@ · %@", JMState(contact), peer];
+    NSDictionary *last=nil;
     if ([self.sectionControl selectedSegment] == 1) {
-        NSDictionary *last = [self.history lastMessageForPeer:peer];
+        last=[self.history lastMessageForPeer:peer];
         NSString *draft = JMString(self.drafts[peer]);
         if ([draft length]) detail = [JML(@"Черновик: ") stringByAppendingString:draft];
         else if (last) detail = [NSString stringWithFormat:@"%@%@", [last[@"outgoing"] boolValue] ? JML(@"Вы: ") : @"", JMString(last[@"text"])];
@@ -3251,7 +3301,6 @@ static NSString *JMState(NSDictionary *contact) {
     NSString *marker=pinned ? @"📌 " : ([self.favoritePeers containsObject:peer] ? @"★ " : @"");
     [cell configureName:[marker stringByAppendingString:JMName(contact)] detail:detail state:JMString(contact[@"state"]) unread:[self.unread[peer] integerValue]];
     if (self.sectionControl.selectedSegment==1) {
-        NSDictionary *last=[self.history lastMessageForPeer:peer];
         [cell setTimestamp:last ? [self listTimestamp:[NSDate dateWithTimeIntervalSince1970:[last[@"timestamp"] doubleValue]]] : nil draft:JMString(self.drafts[peer]).length>0];
         if (last) [cell setTimestampTooltip:[NSDateFormatter localizedStringFromDate:[NSDate dateWithTimeIntervalSince1970:[last[@"timestamp"] doubleValue]] dateStyle:NSDateFormatterMediumStyle timeStyle:NSDateFormatterShortStyle]];
     }

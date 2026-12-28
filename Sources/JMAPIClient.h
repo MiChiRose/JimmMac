@@ -7,6 +7,7 @@
 - (BOOL)client:(JMAPIClient *)client receivedMessage:(NSDictionary *)message;
 - (void)client:(JMAPIClient *)client failedLogin:(NSError *)error;
 @optional
+- (BOOL)client:(JMAPIClient *)client receivedMessages:(NSArray *)messages;
 - (void)client:(JMAPIClient *)client receivedOwnInfo:(NSDictionary *)info;
 - (void)client:(JMAPIClient *)client receivedAccountPreferences:(NSDictionary *)preferences;
 - (void)client:(JMAPIClient *)client receivedTyping:(NSDictionary *)typing;

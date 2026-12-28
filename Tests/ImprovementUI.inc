@@ -585,3 +585,57 @@ static void DirectoryMediaUI(SmokeDelegate *delegate,NSString *output) {
     if (image) CGImageRelease(image);
     CheckUI(!JMCreateWebPPreview([webp subdataWithRange:NSMakeRange(0,12)],8),"the portable decoder rejects a truncated image");
 }
+
+static void MessageBurstUI(SmokeDelegate *delegate) {
+    UIClient *client=[delegate valueForKey:@"client"];
+    JMHistory *history=[delegate valueForKey:@"history"];
+    NSTextView *text=[delegate valueForKey:@"transcript"];
+    NSWindow *chat=[delegate valueForKey:@"chatWindow"];
+    NSNumber *reading=delegate.forcedReading;
+    delegate.forcedReading=@NO;
+    NSString *peer=@"92301", *other=@"92302";
+    [delegate selectPeer:peer];
+    [chat makeKeyAndOrderFront:nil];
+    NSMutableArray *rows=[NSMutableArray array];
+    for (NSUInteger i=0;i<240;i++) {
+        [rows addObject:@{@"peer":peer,@"id":[NSString stringWithFormat:@"burst-%03lu",(unsigned long)i],
+            @"timestamp":@(1794000000+i),@"text":@"History fixture",@"outgoing":@NO}];
+    }
+    NSMutableArray *first=[[rows subarrayWithRange:NSMakeRange(0,100)] mutableCopy];
+    [first addObject:first.firstObject];
+    [first addObject:Incoming(@"other-chat",other,@"Other conversation")];
+    NSUInteger renders=delegate.transcriptRenders, reloads=delegate.listReloads;
+    CheckUI([delegate client:client receivedMessages:first] && delegate.transcriptRenders==renders+1 && delegate.listReloads==reloads+1,
+            "mixed burst redraws transcript and chat list once");
+    CheckUI([history.unreadCounts[peer] integerValue]==100 && [history.unreadCounts[other] integerValue]==1 &&
+            [[[delegate valueForKey:@"unread"] objectForKey:peer] integerValue]==100,"per-chat badges follow committed rows, including duplicates in batch");
+    CheckUI([delegate client:client receivedMessages:first] && delegate.transcriptRenders==renders+1 && delegate.listReloads==reloads+1,
+            "replay after reconnect has no UI side effects");
+    delegate.forcedReading=@YES;
+    [delegate markSelectedRead];
+    CheckUI([history.unreadCounts[peer] integerValue]==100 && [[delegate valueForKey:@"transcriptRanges"] objectForKey:@"burst-000"],
+            "returning to a background chat cannot mark a multi-screen backlog as read");
+    delegate.forcedReading=@NO;
+    [delegate client:client receivedMessages:[rows subarrayWithRange:NSMakeRange(100,100)]];
+    delegate.forcedReading=@YES;
+    [delegate markSelectedRead];
+    CheckUI([history.unreadCounts[peer] integerValue]==200 && [[history firstUnreadIDForPeer:peer] isEqual:@"burst-000"],
+            "a second background batch preserves the first unread row on activation");
+    [delegate jumpToLatest:nil];
+    NSClipView *clip=text.enclosingScrollView.contentView;
+    [clip scrollToPoint:NSZeroPoint];
+    [delegate client:client receivedMessages:[rows subarrayWithRange:NSMakeRange(200,20)]];
+    CheckUI([[delegate valueForKey:@"transcriptRanges"] objectForKey:@"burst-000"] && NSMinY(clip.bounds)<2,
+            "a full 200-row page does not shift while reading its beginning");
+    delegate.forcedReading=@YES;
+    [delegate jumpToLatest:nil];
+    CheckUI(!history.unreadCounts[peer] && [history.unreadCounts[other] integerValue]==1,"jump to latest clears only the selected conversation");
+    [delegate client:client receivedMessages:[rows subarrayWithRange:NSMakeRange(220,20)]];
+    CheckUI([[delegate valueForKey:@"transcriptRanges"] objectForKey:@"burst-220"] &&
+            [history.unreadCounts[peer] integerValue]==20,"a multi-screen arrival in a foreground chat opens at the first unread row");
+    [delegate jumpToLatest:nil];
+    CheckUI([[delegate valueForKey:@"transcriptRanges"] objectForKey:@"burst-239"] && !history.unreadCounts[peer],
+            "latest button reaches the end of the new burst");
+    [delegate markAllRead:nil];
+    delegate.forcedReading=reading;
+}

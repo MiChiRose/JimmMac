@@ -185,6 +185,26 @@
     NSString *sid = self.sessionID;
     [self later:delay block:^{ if ([sid isEqualToString:self.sessionID]) [self poll]; }];
 }
+- (BOOL)deliverMessages:(NSArray *)messages attempt:(NSUInteger)attempt {
+    if (attempt!=self.pollSerial) return NO;
+    if (!messages.count) return YES;
+    BOOL saved=YES;
+    if (messages.count>1 && [self.delegate respondsToSelector:@selector(client:receivedMessages:)]) {
+        saved=[self.delegate client:self receivedMessages:messages];
+    } else {
+        for (NSDictionary *message in messages) {
+            saved=[self.delegate client:self receivedMessage:message];
+            if (!saved || attempt!=self.pollSerial) break;
+        }
+    }
+    // A modal disk error can run the event loop, including logout or reconnect.
+    if (attempt!=self.pollSerial) return NO;
+    if (!saved) {
+        [self status:JML(@"Не удалось сохранить сообщение. Проверяем диск…") connected:NO];
+        [self schedulePoll:5]; // Keep the cursor unchanged until every batch is durable.
+    }
+    return saved;
+}
 - (void)poll {
     if (![self.sessionID length] || self.polling) return;
     self.polling = YES;
@@ -203,8 +223,17 @@
             [self schedulePoll:delay]; return;
         }
         self.failures = 0;
+        NSMutableArray *pending=[NSMutableArray array];
         for (id value in JMArray(data[@"events"])) {
+            if (attempt!=self.pollSerial) return;
             NSDictionary *event = JMDictionary(value);
+            NSDictionary *message=JMMessageFromEvent(event,self.uin);
+            if (message) [pending addObject:message];
+            // Flush before other events to retain their ordering, including sessionEnded.
+            if (message && pending.count<100) continue;
+            if (![self deliverMessages:pending attempt:attempt]) return;
+            [pending removeAllObjects];
+            if (message) continue;
             NSString *type = JMString(event[@"type"]);
             NSDictionary *payload = JMDictionary(event[@"eventData"]);
             if ([type isEqualToString:@"buddylist"]) [self.delegate client:self receivedBuddyList:payload];
@@ -219,14 +248,9 @@
             }
             else if ([type isEqualToString:@"sessionEnded"]) {
                 [self loginFailed:[NSError errorWithDomain:JMAPIErrorDomain code:401 userInfo:@{NSLocalizedDescriptionKey:JML(@"Сервер закрыл сессию. Войдите снова.")}]]; return;
-            } else {
-                NSDictionary *message = JMMessageFromEvent(event, self.uin);
-                if (message && ![self.delegate client:self receivedMessage:message]) {
-                    [self status:JML(@"Не удалось сохранить сообщение. Проверяем диск…") connected:NO];
-                    [self schedulePoll:5]; return; // Do not acknowledge an event until it is saved.
-                }
             }
         }
+        if (![self deliverMessages:pending attempt:attempt]) return;
         long long last = [JMString(data[@"lastSeqNum"]) longLongValue];
         self.sequence = MAX(self.sequence, last);
         [self status:JML(@"Подключено") connected:YES];

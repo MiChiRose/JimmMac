@@ -225,6 +225,8 @@ static NSURL *testDraftRoot;
 @property(nonatomic, strong) NSURL *openedURL;
 @property(nonatomic, copy) NSString *lastError;
 @property(nonatomic, strong) NSNumber *forcedReading;
+@property(nonatomic) NSUInteger transcriptRenders;
+@property(nonatomic) NSUInteger listReloads;
 @property(nonatomic) NSUInteger showWindowCount;
 @property(nonatomic, copy) NSString *copiedMessage;
 @property(nonatomic) BOOL refuseDraftLoss;
@@ -279,6 +281,8 @@ static NSURL *testDraftRoot;
 - (void)storeUploadedAvatar:(NSData *)data forUIN:(NSString *)uin { self.fixtureImage=JMDecodeAvatar(data); self.savedImages++; }
 @end
 @implementation SmokeDelegate
+- (void)renderTranscript { self.transcriptRenders++; [super renderTranscript]; }
+- (void)reloadContacts { self.listReloads++; [super reloadContacts]; }
 - (NSTimeInterval)systemIdleSeconds { return self.fixtureIdle ? self.fixtureIdle.doubleValue : [super systemIdleSeconds]; }
 - (void)completeTermination { self.terminationReplies++; }
 - (void)scheduleAutomaticUpdateChecks {} // No real update requests during fictional UI tests.
@@ -526,7 +530,7 @@ int main(int argc, const char *argv[]) {
         NSString *suite=[@"online.jimm.tests." stringByAppendingString:[[NSUUID UUID] UUIDString]];
         NSUserDefaults *fontDefaults=[[NSUserDefaults alloc] initWithSuiteName:suite]; testAlertDefaults=fontDefaults;
         SmokeDelegate *delegate = [[SmokeDelegate alloc] init]; [app setDelegate:delegate];
-        [delegate applicationDidFinishLaunching:nil];
+        [delegate applicationDidFinishLaunching:[NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:app]];
         delegate.forcedReading=@YES;
         JMChatPreferences *fontPreferences=[[JMChatPreferences alloc] initWithDefaults:fontDefaults];
         [delegate setValue:fontPreferences forKey:@"chatPreferences"]; [delegate applyChatFont];
@@ -568,7 +572,7 @@ int main(int argc, const char *argv[]) {
         [delegate client:client changedStatus:@"В сети · тестовые данные" connected:YES];
         if (getenv("JIMMMAC_IMPROVEMENTS_ONLY")) {
             [delegate setValue:@"111" forKey:@"accountUIN"]; [delegate setValue:[[FixtureAvatarStore alloc] init] forKey:@"avatars"];
-            ImprovementUI(delegate,output); RetroUpgradeUI(delegate,output); ConversationNavigationUI(delegate,output); DirectoryMediaUI(delegate,output);
+            ImprovementUI(delegate,output); RetroUpgradeUI(delegate,output); ConversationNavigationUI(delegate,output); DirectoryMediaUI(delegate,output); MessageBurstUI(delegate);
             [[NSFileManager defaultManager] removeItemAtURL:root error:NULL]; printf("PASS: %lu focused improvement UI checks\n",(unsigned long)uiChecks); return 0;
         }
         {
@@ -932,8 +936,8 @@ int main(int argc, const char *argv[]) {
             alerts.contentStyle=@"preview"; [alerts queueMessageFrom:@"888" name:@"Имя" text:@"Текст для предпросмотра"]; [alerts flushPeer:@"888"];
             CheckUI([[[alerts.posted lastObject] informativeText] isEqualToString:@"Текст для предпросмотра"],"opt-in preview includes message text");
             NSUserNotification *oldPreview=[alerts.posted lastObject]; alerts.contentStyle=@"private";
-            [alerts postNotification:oldPreview]; [alerts userNotificationCenter:nil didDeliverNotification:oldPreview];
-            CheckUI(alerts.posted.count==0 && ![alerts userNotificationCenter:nil shouldPresentNotification:oldPreview],"privacy change rejects stale preview still in OS delivery");
+            [alerts postNotification:oldPreview]; [alerts userNotificationCenter:[NSUserNotificationCenter defaultUserNotificationCenter] didDeliverNotification:oldPreview];
+            CheckUI(alerts.posted.count==0 && ![alerts userNotificationCenter:[NSUserNotificationCenter defaultUserNotificationCenter] shouldPresentNotification:oldPreview],"privacy change rejects stale preview still in OS delivery");
             [alerts queueMessageFrom:@"888" name:@"Скрытое имя" text:@"Скрытый текст"]; [alerts flushPeer:@"888"];
             note=[alerts.posted lastObject]; CheckUI([note.title isEqualToString:@"JimmMac"] && [note.informativeText isEqualToString:@"Новое сообщение"],"private notification hides both sender and text");
             [fontDefaults synchronize]; JMNotificationAlerts *reload=[[JMNotificationAlerts alloc] initWithDefaults:[[NSUserDefaults alloc] initWithSuiteName:suite] center:nil];
@@ -949,7 +953,7 @@ int main(int argc, const char *argv[]) {
             audio.soundInOpenConversation=YES;
             [delegate client:client receivedMessage:Incoming(@"other-chat",@"999",@"Сообщение в другой переписке")]; [alerts flushPeer:@"999"];
             note=[alerts.posted lastObject];
-            CheckUI(alerts.posted.count==1 && [alerts userNotificationCenter:nil shouldPresentNotification:note],"other conversation can notify while application is active");
+            CheckUI(alerts.posted.count==1 && [alerts userNotificationCenter:[NSUserNotificationCenter defaultUserNotificationCenter] shouldPresentNotification:note],"other conversation can notify while application is active");
             [delegate selectPeer:@"999"];
             CheckUI(alerts.posted.count==0 && [[delegate valueForKey:@"unread"] objectForKey:@"999"]==nil,"reading conversation removes its delivered notification");
             [delegate selectPeer:@"222"]; NSClipView *historyClip=linkedTranscript.enclosingScrollView.contentView; [historyClip scrollToPoint:NSZeroPoint];
@@ -960,16 +964,16 @@ int main(int argc, const char *argv[]) {
             Capture(chat,[output stringByAppendingPathComponent:@"UI-unread.png"]);
             [latest performClick:nil]; CheckUI(latest.isHidden && alerts.posted.count==0 && [[delegate valueForKey:@"unread"] objectForKey:@"222"]==nil,"jump to latest clears unread and notification once visible");
             NSUserNotification *late=[[NSUserNotification alloc] init]; late.identifier=@"late-race"; late.userInfo=@{@"kind":@"message",@"account":@"111",@"peer":@"222"};
-            [alerts postNotification:late]; [alerts userNotificationCenter:nil didDeliverNotification:late];
+            [alerts postNotification:late]; [alerts userNotificationCenter:[NSUserNotificationCenter defaultUserNotificationCenter] didDeliverNotification:late];
             CheckUI(alerts.posted.count==0,"late OS delivery is removed after conversation became read");
-            late.userInfo=@{@"kind":@"message",@"account":@"444",@"peer":@"222"}; [alerts postNotification:late]; [alerts userNotificationCenter:nil didDeliverNotification:late];
+            late.userInfo=@{@"kind":@"message",@"account":@"444",@"peer":@"222"}; [alerts postNotification:late]; [alerts userNotificationCenter:[NSUserNotificationCenter defaultUserNotificationCenter] didDeliverNotification:late];
             CheckUI(alerts.posted.count==0,"late delivery from another account is removed");
             delegate.forcedReading=@NO; [delegate client:client receivedMessage:Incoming(@"click-route",@"222",@"Уведомление с переходом")]; [alerts flushPeer:@"222"];
             note=[alerts.posted lastObject]; NSUserNotification *clicked=[[NSUserNotification alloc] init]; clicked.userInfo=note.userInfo; clicked.identifier=note.identifier;
             [delegate selectPeer:@"999"]; composer.string=@"Черновик перед уведомлением"; [delegate textDidChange:[NSNotification notificationWithName:NSTextDidChangeNotification object:composer]];
             // activationType is read-only and supplied by Notification Center.
             // Exercise the shared launch/click handler without faking OS internals.
-            [alerts userNotificationCenter:nil didActivateNotification:clicked];
+            [alerts userNotificationCenter:[NSUserNotificationCenter defaultUserNotificationCenter] didActivateNotification:clicked];
             CheckUI([[delegate valueForKey:@"selectedPeer"] isEqualToString:@"999"],"notification without OS activation is ignored by click delegate");
             delegate.forcedReading=@YES; [alerts handleActivation:clicked];
             CheckUI([[delegate valueForKey:@"selectedPeer"] isEqualToString:@"222"] && [[[delegate valueForKey:@"drafts"] objectForKey:@"999"] isEqualToString:@"Черновик перед уведомлением"],"notification click opens correct conversation and preserves other draft");
@@ -989,7 +993,7 @@ int main(int argc, const char *argv[]) {
             CheckUI([alerts.contentStyle isEqualToString:@"private"],"privacy popup controls actual notification content mode");
             [content selectItemAtIndex:0]; [delegate alertPreferencesChanged:content];
             [delegate testNotification:nil]; note=[alerts.posted lastObject];
-            CheckUI([note.userInfo[@"kind"] isEqualToString:@"test"] && [alerts userNotificationCenter:nil shouldPresentNotification:note],"built-in notification check can present while preferences are frontmost");
+            CheckUI([note.userInfo[@"kind"] isEqualToString:@"test"] && [alerts userNotificationCenter:[NSUserNotificationCenter defaultUserNotificationCenter] shouldPresentNotification:note],"built-in notification check can present while preferences are frontmost");
             Capture([delegate valueForKey:@"preferencesWindow"],[output stringByAppendingPathComponent:@"UI-notification-settings.png"]);
             NSUInteger shows=delegate.showWindowCount; clicked.userInfo=note.userInfo; clicked.identifier=note.identifier; [alerts handleActivation:clicked];
             CheckUI(delegate.showWindowCount==shows+1,"test notification click opens application without a conversation route");
@@ -1026,7 +1030,12 @@ int main(int argc, const char *argv[]) {
             CheckUI([[[delegate valueForKey:@"composerHint"] stringValue] rangeOfString:@"сохранён"].location!=NSNotFound,"saved draft has visible feedback");
             NSMenu *base=[[NSMenu alloc] initWithTitle:@"Native"]; [base addItemWithTitle:@"Копировать" action:@selector(copy:) keyEquivalent:@""];
             NSRange clicked=[linkedTranscript.string rangeOfString:@"Ссылка https://jimm.online/developers"];
-            NSMenu *messageMenu=[delegate textView:linkedTranscript menu:base forEvent:nil atIndex:clicked.location];
+            CheckUI(clicked.location!=NSNotFound,"context menu test message is present");
+            NSUInteger glyphIndex=[linkedTranscript.layoutManager glyphIndexForCharacterAtIndex:clicked.location];
+            NSRect glyphBounds=[linkedTranscript.layoutManager boundingRectForGlyphRange:NSMakeRange(glyphIndex,1) inTextContainer:linkedTranscript.textContainer];
+            NSPoint clickPoint=NSMakePoint(NSMidX(glyphBounds)+linkedTranscript.textContainerOrigin.x,NSMidY(glyphBounds)+linkedTranscript.textContainerOrigin.y);
+            NSEvent *menuClick=[NSEvent mouseEventWithType:NSRightMouseDown location:[linkedTranscript convertPoint:clickPoint toView:nil] modifierFlags:0 timestamp:0 windowNumber:chat.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
+            NSMenu *messageMenu=[delegate textView:linkedTranscript menu:base forEvent:menuClick atIndex:clicked.location];
             CheckUI(messageMenu.numberOfItems==5 && base.numberOfItems==1 && [messageMenu itemAtIndex:1].action==@selector(quoteMessage:),"message context menu adds quote and whole-message copy without replacing native actions");
             NSMenuItem *quoteItem=[messageMenu itemAtIndex:1], *copyItem=[messageMenu itemAtIndex:2];
             [delegate copyWholeMessage:copyItem];
@@ -1035,7 +1044,7 @@ int main(int argc, const char *argv[]) {
             CheckUI([composer.string rangeOfString:@"> Ссылка https://jimm.online/developers"].location!=NSNotFound && [composer.string hasSuffix:@"Мой ответ уже набран"] && client.sendCount==sends,"quote prepends plain text and preserves reply draft without sending");
             Capture(chat,[output stringByAppendingPathComponent:@"UI-message-quote.png"]);
             [delegate flushDrafts]; CheckUI([[[[JMDraftStore alloc] initWithUIN:@"111" root:root] drafts][@"222"] isEqualToString:composer.string],"quoted reply survives account store recreation");
-            CheckUI([delegate textView:linkedTranscript menu:base forEvent:nil atIndex:linkedTranscript.string.length-1]==base,"empty space between messages has no stale message action");
+            CheckUI([delegate textView:linkedTranscript menu:base forEvent:menuClick atIndex:linkedTranscript.string.length-1]==base,"empty space between messages has no stale message action");
             [delegate selectPeer:@"333"]; delegate.copiedMessage=nil; [delegate copyWholeMessage:copyItem];
             CheckUI(delegate.copiedMessage==nil,"stale context action cannot copy from a different conversation");
             [delegate selectPeer:@"222"]; Draft(delegate,composer,@"Первое сообщение");
@@ -1413,7 +1422,11 @@ int main(int argc, const char *argv[]) {
                     for (NSString *key in @[@"themeSmileyButton",@"themeFontButton",@"themeCloseButton",@"themeComposerCount",@"themeConversationTabs",@"themeConversationPicker"]) { NSView *view=[delegate valueForKey:key]; if (!view.isHidden) CheckUI(NSContainsRect(pane.bounds,view.frame),"historical controls fit minimum chat size"); }
                     CheckUI(!NSIntersectsRect([[delegate valueForKey:@"themeSmileyButton"] frame],composer.enclosingScrollView.frame),"smiley button is separate from editable text area");
                     NSBitmapImageRep *buttonPixels=[send bitmapImageRepForCachingDisplayInRect:send.bounds]; [send cacheDisplayInRect:send.bounds toBitmapImageRep:buttonPixels];
-                    NSColor *buttonTop=[[buttonPixels colorAtX:7 y:3] colorUsingColorSpaceName:NSCalibratedRGBColorSpace], *buttonBottom=[[buttonPixels colorAtX:7 y:buttonPixels.pixelsHigh-4] colorUsingColorSpaceName:NSCalibratedRGBColorSpace];
+                    // Sample the same interior points at both 1x and Retina backing scales.
+                    NSInteger sampleX=floor(7.5*buttonPixels.pixelsWide/NSWidth(send.bounds));
+                    NSInteger inset=floor(3.5*buttonPixels.pixelsHigh/NSHeight(send.bounds));
+                    NSColor *buttonTop=[[buttonPixels colorAtX:sampleX y:inset] colorUsingColorSpaceName:NSCalibratedRGBColorSpace];
+                    NSColor *buttonBottom=[[buttonPixels colorAtX:sampleX y:buttonPixels.pixelsHigh-1-inset] colorUsingColorSpaceName:NSCalibratedRGBColorSpace];
                     CGFloat topLight=buttonTop.redComponent+buttonTop.greenComponent+buttonTop.blueComponent, bottomLight=buttonBottom.redComponent+buttonBottom.greenComponent+buttonBottom.blueComponent;
                     CheckUI(topLight>bottomLight+0.06,"reference button highlight is above its shadow in AppKit flipped coordinates");
                     if ([theme isEqual:@"pro2003"]) {
@@ -1489,7 +1502,7 @@ int main(int argc, const char *argv[]) {
             JMSetLanguage(@"en");
             CheckUI([JML(@"Ностальгия · ICQ для Mac 2011") isEqual:@"Nostalgia · ICQ for Mac 2011"],"English localization includes historical appearance names");
             [testAlertDefaults setObject:@"en" forKey:@"InterfaceLanguage"];
-            SmokeDelegate *english=[[SmokeDelegate alloc] init]; [english applicationDidFinishLaunching:nil];
+            SmokeDelegate *english=[[SmokeDelegate alloc] init]; [english applicationDidFinishLaunching:[NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:app]];
             NSWindow *englishLogin=[english valueForKey:@"loginWindow"];
             CheckUI([[[english valueForKey:@"loginButton"] title] isEqual:@"Sign In"] || [[[english valueForKey:@"loginButton"] title] isEqual:@"Sign in"],"English launch translates sign-in button");
             NSSegmentedControl *englishSections=[english valueForKey:@"sectionControl"];
@@ -1509,7 +1522,7 @@ int main(int argc, const char *argv[]) {
             [englishLogin orderOut:nil]; [[english valueForKey:@"chatWindow"] orderOut:nil];
             for (NSString *language in @[@"uk",@"be"]) {
                 [testAlertDefaults setObject:language forKey:@"InterfaceLanguage"];
-                SmokeDelegate *localized=[[SmokeDelegate alloc] init]; [localized applicationDidFinishLaunching:nil];
+                SmokeDelegate *localized=[[SmokeDelegate alloc] init]; [localized applicationDidFinishLaunching:[NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:app]];
                 CheckUI([JMLanguage() isEqual:language],"launch restores the selected Cyrillic language");
                 NSWindow *login=[localized valueForKey:@"loginWindow"];
                 CheckUI([[[localized valueForKey:@"loginButton"] title] isEqual:([language isEqual:@"uk"] ? @"Увійти" : @"Увайсці")],"login uses the selected Cyrillic language");
@@ -1522,7 +1535,7 @@ int main(int argc, const char *argv[]) {
             JMSetLanguage(@"ru"); [testAlertDefaults setObject:@"ru" forKey:@"InterfaceLanguage"]; [app setDelegate:delegate];
             [app setMainMenu:primaryMenu];
 
-            ImprovementUI(delegate,output); RetroUpgradeUI(delegate,output); ConversationNavigationUI(delegate,output); DirectoryMediaUI(delegate,output);
+            ImprovementUI(delegate,output); RetroUpgradeUI(delegate,output); ConversationNavigationUI(delegate,output); DirectoryMediaUI(delegate,output); MessageBurstUI(delegate);
             [delegate selectPeer:@"777"]; [chat setContentSize:NSMakeSize(860,560)];
             emptyView=[delegate valueForKey:@"conversationEmptyView"]; emptyFits=YES;
             for (NSView *view in emptyView.subviews) if (!view.hidden && !NSContainsRect(emptyView.bounds,view.frame)) emptyFits=NO;
